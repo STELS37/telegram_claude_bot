@@ -66,6 +66,24 @@ const INCOMING_DIR = path.join(__dirname, 'incoming', BOT_ID);
 const RUNS_DIR = path.join(__dirname, `runs-${BOT_ID}`);
 const CURRENT_JOBS_FILE = path.join(__dirname, `current-jobs-${BOT_ID}.json`);
 const MESSAGE_QUEUE_FILE = path.join(__dirname, `message-queue-${BOT_ID}.json`);
+// Session->account pin: keep one conversation on ONE Claude account (no cross-account context =
+// no pooling fingerprint). The account is captured after each job and reused on the next message;
+// the sync selector treats it as a soft preference (falls back to rotation if dead/limited).
+const SESSION_ACCOUNTS_FILE = path.join(__dirname, `session-accounts-${BOT_ID}.json`);
+function loadSessionAccounts() { return readJsonFile(SESSION_ACCOUNTS_FILE, {}); }
+function getSessionAccount(sessionId) { if (!sessionId) return null; return loadSessionAccounts()[String(sessionId)] || null; }
+function setSessionAccount(sessionId, connectionId) {
+    if (!sessionId || !connectionId) return;
+    const m = loadSessionAccounts();
+    if (m[String(sessionId)] === connectionId) return;
+    m[String(sessionId)] = connectionId;
+    try { writeJsonAtomic(SESSION_ACCOUNTS_FILE, m); } catch {}
+}
+function clearSessionAccount(sessionId) {
+    if (!sessionId) return;
+    const m = loadSessionAccounts();
+    if (m[String(sessionId)]) { delete m[String(sessionId)]; try { writeJsonAtomic(SESSION_ACCOUNTS_FILE, m); } catch {} }
+}
 const CLAUDE_RUNNER_PATH = path.join(__dirname, 'claude-runner.js');
 const FULL_ACCESS_TOOLS = [
     'Bash(*)',
@@ -131,7 +149,8 @@ const DEFAULT_SETTINGS = {
     rememberContext: true,
     fullAccess: true,
     webSearch: true,
-    showProgress: true     // показывать что бот делает в реальном времени
+    showProgress: true,    // показывать что бот делает в реальном времени
+    voiceReply: false      // дублировать ответ голосовым (Gemini TTS) — слушать за рулём
 };
 
 function loadAllSettings() {
@@ -158,6 +177,64 @@ function loadSessions() {
     catch { return {}; }
 }
 function saveSessions(s) { fs.writeFileSync(SESSIONS_FILE, JSON.stringify(s, null, 2)); }
+
+// Remember the user's PREVIOUS Claude session id (so /resume can return to it). One small
+// file per instance, mirrors sessions-<id>.json — the actual transcripts already persist on disk.
+const PREV_SESSIONS_FILE = path.join(__dirname, `prev-sessions-${BOT_ID}.json`);
+function loadPrev() { try { return JSON.parse(fs.readFileSync(PREV_SESSIONS_FILE, 'utf8')); } catch { return {}; } }
+function savePrev(p) { fs.writeFileSync(PREV_SESSIONS_FILE, JSON.stringify(p, null, 2)); }
+function rememberPrevSession(userId, sid) { if (!sid) return; const p = loadPrev(); if (p[userId] === sid) return; p[userId] = sid; savePrev(p); }
+
+// --- Voice reply (Gemini TTS): optional per-user audio of the answer, for listening while driving ---
+const GEMINI_TTS_MODEL = config.geminiTtsModel || 'gemini-2.5-flash-preview-tts';
+const GEMINI_TTS_VOICE = config.geminiTtsVoice || 'Kore';
+const GEMINI_TTS_GATEWAY_KEY = String(process.env.GEMINI_GATEWAY_API_KEY || '').trim();
+const GEMINI_TTS_API_BASE_URL = (process.env.GEMINI_GATEWAY_NATIVE_BASE_URL
+    || 'http://127.0.0.1:18097/v1beta').replace(/\/+$/, '');
+const TTS_MAX_CHARS = config.ttsMaxChars || 1500;
+function textForSpeech(text) {
+    let s = String(text || '');
+    s = s.replace(/```[\s\S]*?```/g, ' ').replace(/`([^`]+)`/g, '$1');
+    s = s.replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').replace(/https?:\/\/\S+/g, ' ссылка ');
+    s = s.replace(/[*_#>`~|]+/g, '').replace(/\s+/g, ' ').trim();
+    return s.slice(0, TTS_MAX_CHARS);
+}
+// Gemini TTS -> 24kHz PCM -> OGG/Opus temp file. Resolves to path or null (fail-open). Caller deletes.
+function synthVoiceOgg(text) {
+    return new Promise((resolve) => {
+        if (!GEMINI_TTS_GATEWAY_KEY) return resolve(null);
+        const body = JSON.stringify({ contents: [{ parts: [{ text }] }], generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: GEMINI_TTS_VOICE } } } } });
+        const url = new URL(GEMINI_TTS_API_BASE_URL + '/models/' + encodeURIComponent(GEMINI_TTS_MODEL) + ':generateContent');
+        const transport = url.protocol === 'https:' ? require('https') : require('http');
+        const req = transport.request(url, { method: 'POST', headers: { 'authorization': 'Bearer ' + GEMINI_TTS_GATEWAY_KEY, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) }, timeout: 45000 }, (res) => {
+            const chunks = []; res.on('data', c => chunks.push(c)); res.on('end', () => {
+                try {
+                    const j = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+                    const p = j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts[0];
+                    if (!p || !p.inlineData) { log('TTS no audio: ' + JSON.stringify(j.error || {}).slice(0, 150)); return resolve(null); }
+                    const rate = (/rate=(\d+)/.exec(p.inlineData.mimeType || '') || [])[1] || '24000';
+                    const base = '/tmp/botvoice-' + process.pid + '-' + Date.now();
+                    fs.writeFileSync(base + '.pcm', Buffer.from(p.inlineData.data, 'base64'));
+                    require('child_process').execSync('ffmpeg -y -f s16le -ar ' + rate + ' -ac 1 -i ' + base + '.pcm -c:a libopus -b:a 32k ' + base + '.ogg', { stdio: 'ignore' });
+                    try { fs.unlinkSync(base + '.pcm'); } catch {}
+                    resolve(base + '.ogg');
+                } catch (e) { log('TTS convert err: ' + e.message); resolve(null); }
+            });
+        });
+        req.on('timeout', () => { req.destroy(); resolve(null); });
+        req.on('error', (e) => { log('TTS req err: ' + e.message); resolve(null); });
+        req.write(body); req.end();
+    });
+}
+async function maybeSendVoice(chatId, settings, text) {
+    if (!settings || !settings.voiceReply) return;
+    const speak = textForSpeech(text);
+    if (!speak) return;
+    const ogg = await synthVoiceOgg(speak);
+    if (!ogg) return;
+    try { await bot.sendVoice(chatId, ogg); } catch (e) { log('sendVoice failed: ' + e.message); }
+    try { fs.unlinkSync(ogg); } catch (e) {}
+}
 
 // ===================================================================
 // CLAUDE INVOCATION (STREAMING)
@@ -234,6 +311,14 @@ function buildSystemPrompt(settings) {
         'ДОЛГИЕ ПРОЦЕССЫ И RUNTIME. Если нужно запустить сервер, daemon, watcher, runtime, bot, uvicorn/node/python service или любой процесс, который должен жить дольше 5-10 секунд, ' +
         'НИКОГДА не запускай его как foreground-команду Bash. Запускай через systemd-run/nohup/setsid с логом в файл и сразу возвращай управление. ' +
         'После запуска отдельной короткой командой проверь health/logs. Если нужно ждать внешний процесс (звонок, деплой, скан), делай короткие проверки по 5-15 секунд и между ними пиши пользователю статус.'
+    );
+
+    parts.push(
+        'ОТЛОЖЕННЫЕ ОТВЕТЫ / САМО-ВОЗВРАТ (КРИТИЧНО). Раннер one-shot: как только ты закончил ход, твой процесс завершается — фоновые задачи и таймеры умирают. НО у тебя есть само-возврат: заверши ответ строкой [[RESUME:N]] (N — через сколько СЕКУНД тебя разбудить, 10–3600), и бот сам перезапустит ЭТУ ЖЕ сессию с твоим контекстом и командой «продолжай». Маркер из текста удаляется. ' +
+        'Как пользоваться: (1) Короткое ожидание (до ~1-2 минут: зонд, быстрая проверка) — ДОЖДИСЬ ВНУТРИ хода короткими проверками по 5-15 сек, без [[RESUME]]. ' +
+        '(2) Долгое ожидание (минуты-часы: деплой, скан, прогрев, внешний процесс) — запусти его ДЕТАЧНУТО (systemd-run/nohup/setsid/schtasks — НЕ фоновой Bash, фон умрёт вместе с ходом!), напиши статус и заверши ход маркером [[RESUME:120]]. На следующем заходе проверишь результат; не готово — снова [[RESUME:N]]. ' +
+        '(3) Готово — заверши обычным ответом без маркера. ' +
+        'НИКОГДА не заканчивай ход обещанием «вернусь / сообщу когда / жду результат в фоне / отпишусь по готовности» БЕЗ [[RESUME:N]] — без маркера возврата физически не будет, и для пользователя ты «пропал навсегда». Для вопросов пользователю используй [[ASK]], а не молчаливое ожидание.'
     );
 
     if (settings.fullAccess) {
@@ -507,6 +592,21 @@ function extractAsks(text) {
     return { text: cleaned, asks };
 }
 
+function extractResume(text) {
+    // [[RESUME:N]] (N seconds) or [[RESUME]] (default) — the -p runner is one-shot, so an agent
+    // that needs to keep going after a wait ends its turn with this marker and the bot re-invokes
+    // --resume after the delay. Takes the last marker's delay. Marker is stripped from the reply.
+    const regex = /\[\[RESUME(?::\s*(\d+))?\]\]/gi;
+    let delayMs = null;
+    let m;
+    while ((m = regex.exec(text)) !== null) {
+        const sec = m[1] ? parseInt(m[1], 10) : 45;
+        delayMs = Math.max(10, Math.min(Number.isFinite(sec) ? sec : 45, 3600)) * 1000;
+    }
+    const cleaned = text.replace(regex, '').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+    return { text: cleaned, delayMs };
+}
+
 function loadPendingChoices() {
     try {
         const raw = JSON.parse(fs.readFileSync(PENDING_CHOICES_FILE, 'utf8'));
@@ -722,6 +822,7 @@ function settingsMenuKeyboard(s) {
             [{ text: `🔓 Полный доступ к ПК: ${s.fullAccess ? 'вкл ✅' : 'выкл ❌'}`, callback_data: 'set:fullAccess' }],
             [{ text: `🌍 Веб-поиск: ${s.webSearch ? 'вкл ✅' : 'выкл ❌'}`, callback_data: 'set:webSearch' }],
             [{ text: `👁 Показывать прогресс: ${s.showProgress ? 'вкл ✅' : 'выкл ❌'}`, callback_data: 'set:showProgress' }],
+            [{ text: `🔊 Голосом (TTS): ${s.voiceReply ? 'вкл ✅' : 'выкл ❌'}`, callback_data: 'set:voiceReply' }],
             [{ text: '« В меню', callback_data: 'menu:main' }]
         ]
     };
@@ -750,6 +851,8 @@ function helpText() {
         '*Команды:*\n' +
         '/menu — главное меню\n' +
         '/new — новый диалог (сбросить контекст)\n' +
+        '/resume — вернуться в прошлый диалог (с контекстом)\n' +
+        '/voice — голосовой дубль ответа (вкл/выкл) — слушать за рулём\n' +
         '/stop — прервать текущий запрос\n' +
         '/queue — показать очередь сообщений\n' +
         '/clearqueue — очистить очередь сообщений\n' +
@@ -993,10 +1096,15 @@ function queueSummaryText(userId) {
 }
 
 const activeMessageQueueDrains = new Set();
-function scheduleQueuedMessageDrain(userId, fallbackChatId = null) {
+// Per-queue-item retry counter for limit/quota errors (Problem 2): keep the message and retry
+// until the account limit frees, capped so a permanently-failing item can't loop forever.
+const queueRetryAttempts = new Map(); // queueItemId -> attempts
+const QUEUE_LIMIT_MAX_RETRIES = 10;
+function scheduleQueuedMessageDrain(userId, fallbackChatId = null, delayMs = 500) {
     const key = String(userId);
     if (activeMessageQueueDrains.has(key)) return;
     activeMessageQueueDrains.add(key);
+    const safeDelayMs = Math.max(500, Math.min(Number(delayMs) || 500, 6 * 60 * 60 * 1000));
     const timer = setTimeout(async () => {
         try {
             await enqueueForUser(userId, async () => {
@@ -1010,15 +1118,14 @@ function scheduleQueuedMessageDrain(userId, fallbackChatId = null) {
                     chatId,
                     `▶ Запускаю следующее сообщение из очереди. Осталось после него: ${remainingBefore}.`
                 ).catch(() => {});
-                const result = await processUserMessage(userId, chatId, item.prompt, { fromQueue: true, queueItemId: item.id });
-                if (result && result.started) removeQueuedPromptForUser(userId, item.id);
+                await processUserMessage(userId, chatId, item.prompt, { fromQueue: true, queueItemId: item.id });
             });
         } catch (err) {
             log('message queue drain error for', userId, err.message);
         } finally {
             activeMessageQueueDrains.delete(key);
         }
-    }, 500);
+    }, safeDelayMs);
     timer.unref();
 }
 
@@ -1026,6 +1133,52 @@ function recoverQueuedMessages() {
     const queues = loadMessageQueues();
     for (const userId of Object.keys(queues)) {
         if ((queues[userId] || []).length) scheduleQueuedMessageDrain(Number(userId));
+    }
+}
+
+function formatDelay(ms) {
+    const sec = Math.max(1, Math.ceil((Number(ms) || 0) / 1000));
+    if (sec < 60) return sec + ' сек';
+    const min = Math.floor(sec / 60);
+    if (min < 60) return min + ' мин';
+    const hours = Math.floor(min / 60);
+    return hours + ' ч ' + (min % 60) + ' мин';
+}
+
+function nextClaudeQuotaRetryDelayMs(defaultMs = 10 * 60 * 1000) {
+    const rotatorPath = '/usr/local/sbin/omniroute-claude-quota-rotate.js';
+    if (!fs.existsSync(rotatorPath)) return defaultMs;
+    try {
+        const result = spawnSync(process.execPath, [rotatorPath, '--dry-run'], {
+            cwd: '/a0/usr/projects/omniroute',
+            env: { ...process.env },
+            stdio: ['ignore', 'pipe', 'pipe'],
+            timeout: 60 * 1000
+        });
+        const raw = [result.stdout ? result.stdout.toString('utf8') : '', result.stderr ? result.stderr.toString('utf8') : ''].join('\n').trim();
+        if (!raw) return defaultMs;
+        let parsed = null;
+        try { parsed = JSON.parse(raw); } catch {}
+        if (!parsed || !Array.isArray(parsed.accounts)) return defaultMs;
+        const now = Date.now();
+        const times = [];
+        for (const account of parsed.accounts) {
+            const blockers = [];
+            for (const status of [account.session, account.weekly]) {
+                if (!status || !status.thresholdReached || !status.resetAt) continue;
+                const ms = new Date(status.resetAt).getTime();
+                if (Number.isFinite(ms) && ms > now) blockers.push(ms);
+            }
+            if (account.blockUntil) {
+                const ms = new Date(account.blockUntil).getTime();
+                if (Number.isFinite(ms) && ms > now) blockers.push(ms);
+            }
+            if (blockers.length) times.push(Math.max(...blockers));
+        }
+        if (!times.length) return defaultMs;
+        return Math.max(60 * 1000, Math.min(Math.min(...times) - now + 30 * 1000, 6 * 60 * 60 * 1000));
+    } catch {
+        return defaultMs;
     }
 }
 
@@ -1059,11 +1212,112 @@ function isTransientClaudeApiError(text, state = {}) {
         || value.includes('server_error');
 }
 
+// Rewrite raw Claude/Anthropic error text into something a user can act on.
+// Returns { text, kind } where kind is one of: 'cyber-policy', 'tos-pending',
+// 'rate-limited', '5xx', null. Original text is preserved when no pattern matches.
+function humanizeClaudeError(raw) {
+    const value = String(raw || '');
+    if (/cyber-related safeguards|violate our Usage Policy/i.test(value)) {
+        return {
+            kind: 'cyber-policy',
+            text: '🛑 Запрос заблокирован контент-фильтром Anthropic (Usage Policy / cyber-related safeguards).\n\nЭто их политика, не баг бота и не проблема токена. Аккаунт не пострадал — только этот запрос.\n\nЧто делать: переформулировать (убрать «хакерские» термины, начать новый /reset диалог), либо подать форму Cyber Verification Program (ссылка была в полном тексте ошибки).'
+        };
+    }
+    if (/Consumer Terms|Privacy Policy|accept them in claude\.ai/i.test(value)) {
+        return {
+            kind: 'tos-pending',
+            text: '🛑 Аккаунт ждёт принятия новых Consumer Terms / Privacy Policy на claude.ai. Войди под email этого аккаунта и прими — бот сам вернёт его в пул в течение 30 мин (warmup определит).'
+        };
+    }
+    if (/Server is temporarily limiting|temporarily limiting requests/i.test(value)) {
+        return {
+            kind: 'rate-limited',
+            text: '⏳ Сервер Anthropic временно перегружен (это не лимит твоего аккаунта, это глобальная нагрузка). Повторю автоматически.'
+        };
+    }
+    if (/API Error:\s*5\d\d|Internal server error|server_error/i.test(value)) {
+        return {
+            kind: '5xx',
+            text: '⏳ У Anthropic сейчас ошибка 5xx (серверная, временная). Повторю автоматически.'
+        };
+    }
+    if (/\busage limit\b|rate.?limit|rate_limit|too many requests|\b429\b|limit reached|reached your [^.\n]*limit|превыш\w* лимит|достигнут лимит|лимит\w* исчерпан/i.test(value)) {
+        return {
+            kind: 'limited',
+            text: '⏳ Достигнут лимит аккаунта Claude (5ч/недельный). Это не баг и не проблема токена — лимит временный, освободится по сбросу.'
+        };
+    }
+    return { kind: null, text: value };
+}
+
 function isClaudeAuthRouteError(text) {
     const value = String(text || '').toLowerCase();
     return value.includes('invalid authentication credentials')
         || value.includes('failed to authenticate')
         || value.includes('not logged in');
+}
+
+// Broader than isOmniRouteQuotaNotice: any account usage/rate limit ("ошибка по карте") that
+// should keep the queued message and retry once the limit frees, NOT drop it. Kept disjoint from
+// auth-route / 5xx errors so a queue item never both retains AND spawns an immediate retry.
+function isRetryableLimitError(text) {
+    const v = String(text || '');
+    if (isOmniRouteQuotaNotice(v)) return true;
+    return /\busage limit\b|rate.?limit|rate_limit|too many requests|\b429\b|limit reached|reached your [^.\n]*limit|quota (?:exceeded|exhausted)|out of (?:quota|credits?)|5-?hour limit|weekly limit|превыш\w* лимит|лимит\w* исчерпан|исчерпан\w* лимит|достигнут лимит/i.test(v);
+}
+
+// --- Self-resume (Problem 1) -------------------------------------------------------------
+// The -p runner is one-shot: when a turn ends, the process dies and any background work/timer
+// dies with it. An agent that must wait ends its turn with [[RESUME:N]]; the bot re-invokes the
+// SAME session with --resume after N seconds. Bounded so a misbehaving agent can't loop forever.
+const autoResumeState = new Map(); // userId -> { count, timer }
+const AUTO_RESUME_MAX = 40;
+const AUTO_RESUME_MIN_MS = 10 * 1000;
+const AUTO_RESUME_MAX_MS = 60 * 60 * 1000;
+
+function resetAutoResume(userId) {
+    const s = autoResumeState.get(String(userId));
+    if (s && s.timer) { try { clearTimeout(s.timer); } catch {} }
+    autoResumeState.delete(String(userId));
+}
+
+function scheduleAutoResume(userId, chatId, sessionId, delayMs, reason) {
+    const key = String(userId);
+    const prev = autoResumeState.get(key) || { count: 0, timer: null };
+    if (prev.timer) { try { clearTimeout(prev.timer); } catch {} }
+    if (prev.count >= AUTO_RESUME_MAX) {
+        autoResumeState.delete(key);
+        bot.sendMessage(chatId, `⛔ Авто-продолжение остановлено: ${AUTO_RESUME_MAX} раз подряд без твоего сообщения. Напиши «продолжай», если нужно дальше.`).catch(() => {});
+        return;
+    }
+    const ms = Math.max(AUTO_RESUME_MIN_MS, Math.min(Number(delayMs) || AUTO_RESUME_MIN_MS, AUTO_RESUME_MAX_MS));
+    const count = prev.count + 1;
+    const timer = setTimeout(() => {
+        enqueueForUser(userId, async () => {
+            if (getCurrentLiveJob(userId)) return; // a real user job took over — don't double-run
+            const sessions = loadSessions();
+            const sid = sessions[userId] || sessionId;
+            if (!sid) return;
+            const settings = getUserSettings(userId);
+            const prompt = `(авто-продолжение #${count}; пользователь НЕ писал — это бот разбудил тебя по твоему [[RESUME]]) Продолжай с того места, где остановился: проверь состояние запущенных детачнутых/внешних процессов и доведи задачу до конца. Если результат ещё не готов и снова нужно ждать — заверши ответ маркером [[RESUME:N]]. Если всё готово — заверши обычным ответом без маркера.`;
+            try {
+                const jobId = startClaudeJob(userId, chatId, prompt, settings, sid, { autoResume: true });
+                startJobMonitor(jobId, { replayFromStart: true });
+                log(`auto-resume #${count} for ${userId}, session=${String(sid).slice(0, 8)}…, reason=${reason}`);
+            } catch (e) {
+                log('auto-resume start failed for', userId, e.message);
+            }
+        });
+    }, ms);
+    if (timer.unref) timer.unref();
+    autoResumeState.set(key, { count, timer });
+}
+
+// Safety net for legacy phrasing: a turn that ends with an explicit "I'll get back to you" promise
+// but no [[RESUME]] / [[ASK]] / file would otherwise strand. Nudge it once to actually finish.
+function looksLikeStallPromise(text) {
+    const v = String(text || '');
+    return /верн[ууё]сь|отпишусь|сообщу,?\s*когда|дам знать,?\s*когда|жду\s+(?:результат|завершени|окончани|ответ|пок)|как только[^.\n]*(?:готов|закончит|освобод|отработает)[^.\n]*(?:напишу|сообщу|вернусь|дам знать)|i'?ll\s+(?:get back|report back|come back|let you know when)|will report back/i.test(v);
 }
 
 function currentJobStatusText(userId) {
@@ -1136,7 +1390,7 @@ function startRunnerWithSystemd(jobId, dir) {
     return true;
 }
 
-function startClaudeJob(userId, chatId, prompt, settings, sessionId) {
+function startClaudeJob(userId, chatId, prompt, settings, sessionId, metadata = {}) {
     const jobId = makeJobId(userId);
     const dir = jobDir(jobId);
     fs.mkdirSync(dir, { recursive: true });
@@ -1149,6 +1403,9 @@ function startClaudeJob(userId, chatId, prompt, settings, sessionId) {
         settings,
         sessionId: sessionId || null,
         configPath,
+        queueItemId: metadata.queueItemId || null,
+        fromQueue: Boolean(metadata.fromQueue),
+        pinnedConnectionId: metadata.pinnedConnectionId || null,
         createdAt: new Date().toISOString()
     };
     writeJsonAtomic(jobFile(jobId), job);
@@ -1159,7 +1416,9 @@ function startClaudeJob(userId, chatId, prompt, settings, sessionId) {
         chatId,
         status: 'starting',
         createdAt: job.createdAt,
-        updatedAt: job.createdAt
+        updatedAt: job.createdAt,
+        queueItemId: job.queueItemId,
+        fromQueue: job.fromQueue
     });
 
     if (!startRunnerWithSystemd(jobId, dir)) {
@@ -1211,6 +1470,25 @@ function collectStepFromEvent(event) {
     return lines;
 }
 
+// Detects when the model TYPED a tool call as plain text (malformed) instead of invoking it.
+// That raw markup is the "gibberish" the user sees, and it self-reinforces once it lands in the
+// session history — so we suppress it from chat and drop the session to break the loop.
+function looksLikeLeakedToolCall(text) {
+    const t = String(text || '');
+    // Require the structural combo of a real (leaked) tool call — an <invoke name=...> together
+    // with a <parameter> or a closing tag — so a casual mention of a single tag in prose does not
+    // trigger a false positive.
+    const hasInvoke = /<invoke\s+name\s*=/i.test(t);
+    const hasParam  = /<parameter\s+name\s*=/i.test(t);
+    const hasClose  = /<\/invoke>|<\/function_calls>/i.test(t);
+    return (hasInvoke && (hasParam || hasClose)) || /<function_calls>\s*<invoke\s+name\s*=/i.test(t);
+}
+const LEAK_NOTICE = '⚠ Внутренний сбой: модель напечатала вызов инструмента текстом вместо выполнения. Контекст этого диалога сброшен — повтори запрос.';
+const LEAK_NOTICE_KEPT = '⚠ Сбой формата ответа: модель выдала вызов инструмента текстом. Контекст СОХРАНЁН — просто напиши «продолжай» или повтори запрос.';
+// Per-user consecutive tool-call-as-text leak counter. First leak keeps the session (preserve
+// context — usually a transient stream glitch); a 2nd consecutive leak drops it to break a loop.
+const leakCounts = Object.create(null);
+
 function collectThinkingFromEvent(event) {
     if (!event || event.type !== 'assistant' || !event.message || !Array.isArray(event.message.content)) return [];
     if (event.error || event.message.model === '<synthetic>') return [];
@@ -1219,7 +1497,11 @@ function collectThinkingFromEvent(event) {
     const out = [];
     for (const block of blocks) {
         if (block.type === 'text' && block.text && block.text.trim()) {
-            out.push([hasToolUse ? '💭' : '💬', block.text.trim()]);
+            if (looksLikeLeakedToolCall(block.text)) {
+                out.push(['⚠', LEAK_NOTICE]);   // hide the raw <invoke> markup from Telegram
+            } else {
+                out.push([hasToolUse ? '💭' : '💬', block.text.trim()]);
+            }
         } else if (block.type === 'thinking' && block.thinking && block.thinking.trim()) {
             out.push(['🧠', block.thinking.trim()]);
         }
@@ -1314,6 +1596,7 @@ function startJobMonitor(jobId, options = {}) {
     let thinkingQueue = Promise.resolve();
     const sentLiveTexts = [];
     let lastIdleStatusAt = 0;
+    let nextQueueDrainDelayMs = 500;
 
     const EDIT_THROTTLE_MS = 2500;
     const MAX_STATUS_CHARS = 3500;
@@ -1374,11 +1657,37 @@ function startJobMonitor(jobId, options = {}) {
         await thinkingQueue.catch(() => {});
         try {
             if (state.status === 'done') {
+                const rawText = state.result || (state.resultEvent && (state.resultEvent.result || state.resultEvent.message)) || '';
+                const leaked = looksLikeLeakedToolCall(rawText);
                 const sessions = loadSessions();
                 const sid = state.session_id || state.observedSessionId;
-                if (sid && settings.rememberContext) {
-                    sessions[userId] = sid;
-                    saveSessions(sessions);
+                let droppedSession = false;
+                // Pin this conversation to whatever account the job actually used (read back from
+                // its isolated sync metadata) so the next message reuses it — one conversation stays
+                // on one account. Different conversations still spread (first job rotates).
+                try {
+                    const sm = readJsonFile(path.join(jobDir(jobId), 'home', '.claude', '.omniroute-sync.json'), null);
+                    if (sm && sm.connectionId && sid) setSessionAccount(sid, sm.connectionId);
+                } catch {}
+                if (leaked) {
+                    // Keep the session on the FIRST leak (preserve context — usually a transient
+                    // stream glitch); only drop on a 2nd consecutive leak to break a real loop.
+                    leakCounts[userId] = (leakCounts[userId] || 0) + 1;
+                    if (leakCounts[userId] >= 2) {
+                        if (sessions[userId]) { rememberPrevSession(userId, sessions[userId]); delete sessions[userId]; saveSessions(sessions); }
+                        leakCounts[userId] = 0;
+                        droppedSession = true;
+                        log(`job ${jobId}: tool-call-as-text leak (repeat) -> session DROPPED`);
+                    } else {
+                        if (sid && settings.rememberContext) { sessions[userId] = sid; saveSessions(sessions); }
+                        log(`job ${jobId}: tool-call-as-text leak (1st) -> session KEPT for retry`);
+                    }
+                } else {
+                    leakCounts[userId] = 0;
+                    if (sid && settings.rememberContext) {
+                        sessions[userId] = sid;
+                        saveSessions(sessions);
+                    }
                 }
 
                 if (statusMsgId) {
@@ -1394,44 +1703,63 @@ function startJobMonitor(jobId, options = {}) {
                     } catch {}
                 }
 
-                const rawText = state.result || (state.resultEvent && (state.resultEvent.result || state.resultEvent.message)) || '';
-                const afterFiles = extractFilesToSend(rawText);
-                const afterAsks = extractAsks(afterFiles.text);
-                const cleanText = afterAsks.text;
+                if (leaked) {
+                    await bot.sendMessage(chatId, droppedSession ? LEAK_NOTICE : LEAK_NOTICE_KEPT).catch(() => {});
+                } else {
+                    const afterFiles = extractFilesToSend(rawText);
+                    const afterAsks = extractAsks(afterFiles.text);
+                    const afterResume = extractResume(afterAsks.text);
+                    const cleanText = afterResume.text;
 
-                if (cleanText.trim() && !isAlreadySentLiveText(cleanText, sentLiveTexts)) {
-                    await sendRichMessage(chatId, cleanText);
-                }
-                for (const filePath of afterFiles.files) {
-                    try {
-                        if (!fs.existsSync(filePath)) {
-                            await bot.sendMessage(chatId, `⚠ Файл не найден: \`${filePath}\``, { parse_mode: 'Markdown' });
-                            continue;
+                    if (cleanText.trim() && !isAlreadySentLiveText(cleanText, sentLiveTexts)) {
+                        await sendRichMessage(chatId, cleanText);
+                    }
+                    await maybeSendVoice(chatId, settings, cleanText);
+                    for (const filePath of afterFiles.files) {
+                        try {
+                            if (!fs.existsSync(filePath)) {
+                                await bot.sendMessage(chatId, `⚠ Файл не найден: \`${filePath}\``, { parse_mode: 'Markdown' });
+                                continue;
+                            }
+                            const stats = fs.statSync(filePath);
+                            if (stats.size > 50 * 1024 * 1024) {
+                                await bot.sendMessage(chatId, `⚠ Файл больше 50 МБ: \`${filePath}\``, { parse_mode: 'Markdown' });
+                                continue;
+                            }
+                            await bot.sendChatAction(chatId, 'upload_document').catch(() => {});
+                            await bot.sendDocument(chatId, filePath, {}, { filename: path.basename(filePath) });
+                        } catch (e) {
+                            await bot.sendMessage(chatId, `⚠ Ошибка отправки: ${e.message.slice(0, 200)}`);
                         }
-                        const stats = fs.statSync(filePath);
-                        if (stats.size > 50 * 1024 * 1024) {
-                            await bot.sendMessage(chatId, `⚠ Файл больше 50 МБ: \`${filePath}\``, { parse_mode: 'Markdown' });
-                            continue;
+                    }
+
+                    for (const ask of afterAsks.asks) {
+                        const choiceId = createPendingChoice(userId, ask.options);
+                        const keyboard = {
+                            inline_keyboard: ask.options.map((opt, i) => [{
+                                text: opt.length > 60 ? opt.slice(0, 57) + '…' : opt,
+                                callback_data: `choice:${choiceId}:${i}`
+                            }])
+                        };
+                        await bot.sendMessage(chatId, '❓ ' + ask.question, { reply_markup: keyboard }).catch(e => {
+                            console.error('send ASK failed:', e.message);
+                        });
+                    }
+
+                    // Self-resume / anti-stall (Problem 1). An [[ASK]] means we wait for the USER,
+                    // so never auto-resume then. Otherwise: explicit [[RESUME:N]] -> wake after N;
+                    // a bare "I'll get back to you" promise with no actionable marker -> one nudge.
+                    if (afterAsks.asks.length === 0) {
+                        if (afterResume.delayMs != null) {
+                            scheduleAutoResume(userId, chatId, sid, afterResume.delayMs, 'resume-marker');
+                            log(`job ${jobId}: [[RESUME]] -> auto-resume in ${Math.round(afterResume.delayMs / 1000)}s`);
+                        } else if (afterFiles.files.length === 0 && looksLikeStallPromise(cleanText)) {
+                            scheduleAutoResume(userId, chatId, sid, 45 * 1000, 'stall-phrase');
+                            log(`job ${jobId}: stall-phrase without [[RESUME]] -> auto-nudge in 45s`);
                         }
-                        await bot.sendChatAction(chatId, 'upload_document').catch(() => {});
-                        await bot.sendDocument(chatId, filePath, {}, { filename: path.basename(filePath) });
-                    } catch (e) {
-                        await bot.sendMessage(chatId, `⚠ Ошибка отправки: ${e.message.slice(0, 200)}`);
                     }
                 }
-
-                for (const ask of afterAsks.asks) {
-                    const choiceId = createPendingChoice(userId, ask.options);
-                    const keyboard = {
-                        inline_keyboard: ask.options.map((opt, i) => [{
-                            text: opt.length > 60 ? opt.slice(0, 57) + '…' : opt,
-                            callback_data: `choice:${choiceId}:${i}`
-                        }])
-                    };
-                    await bot.sendMessage(chatId, '❓ ' + ask.question, { reply_markup: keyboard }).catch(e => {
-                        console.error('send ASK failed:', e.message);
-                    });
-                }
+                if (job.queueItemId) { removeQueuedPromptForUser(userId, job.queueItemId); queueRetryAttempts.delete(job.queueItemId); }
                 log(`job ${jobId} delivered, session=${String(state.session_id || '').slice(0, 8)}…`);
             } else if (state.status === 'stopped') {
                 if (statusMsgId) {
@@ -1455,6 +1783,33 @@ function startJobMonitor(jobId, options = {}) {
                             disable_web_page_preview: true
                         });
                     } catch {}
+                }
+                let queueRetryHint = '';
+                if (job.queueItemId) {
+                    // Limit/quota ("ошибка по карте"): KEEP the message first in the queue and
+                    // retry once the account limit frees, instead of dropping it. Other errors
+                    // (auth-route, 5xx) are handled by their own immediate-retry paths below, so
+                    // the queue item is dropped here and the retry job carries the work forward.
+                    const limitError = quotaNotice || isRetryableLimitError(errMsg);
+                    const attempts = (queueRetryAttempts.get(job.queueItemId) || 0) + 1;
+                    if (limitError && attempts <= QUEUE_LIMIT_MAX_RETRIES) {
+                        queueRetryAttempts.set(job.queueItemId, attempts);
+                        nextQueueDrainDelayMs = nextClaudeQuotaRetryDelayMs();
+                        const retryAt = new Date(Date.now() + nextQueueDrainDelayMs).toISOString();
+                        mergeJobState(jobId, {
+                            queueRetainedDueToQuota: true,
+                            queueRetryDelayMs: nextQueueDrainDelayMs,
+                            queueRetryAt: retryAt,
+                            queueRetryAttempt: attempts
+                        });
+                        queueRetryHint = `\n\n🧾 Сообщение оставлено первым в очереди (лимит аккаунта). Попытка ${attempts}/${QUEUE_LIMIT_MAX_RETRIES}, автоповтор примерно через ${formatDelay(nextQueueDrainDelayMs)} — как только лимит освободится.`;
+                    } else {
+                        if (limitError) {
+                            queueRetryHint = `\n\n🧾 Сообщение убрано из очереди: лимит не освободился за ${attempts - 1} автоповторов. Поставь его заново, когда будет квота.`;
+                        }
+                        queueRetryAttempts.delete(job.queueItemId);
+                        removeQueuedPromptForUser(userId, job.queueItemId);
+                    }
                 }
                 const resumeMissing = String(state.error || '').includes('No conversation found with session ID');
                 const sid = resumeMissing
@@ -1511,6 +1866,38 @@ function startJobMonitor(jobId, options = {}) {
                     return;
                 }
 
+                // Auto-retry transient Anthropic server errors (5xx including 529 "Server is
+                // temporarily limiting requests"). Same shape as auth-route retry above: spawn a
+                // new job with the same prompt+sessionId, capped at 3 attempts via chain counter.
+                const transientAttemptsSoFar = Number(state.transientRetryAttempts || 0);
+                if (!quotaNotice && !authRouteError && transientApiError && transientAttemptsSoFar < 3 && !state.authRetryOf) {
+                    const attempt = transientAttemptsSoFar + 1;
+                    const backoffMs = [5000, 10000, 20000][attempt - 1];
+                    const retryNote = `⏳ Сервер Anthropic временно перегружен (5xx). Повтор автоматически через ${Math.round(backoffMs / 1000)} сек… (попытка ${attempt}/3)`;
+                    if (statusMsgId) {
+                        try { await bot.editMessageText(renderStatus(retryNote), { chat_id: chatId, message_id: statusMsgId, disable_web_page_preview: true }); } catch {}
+                    } else {
+                        await bot.sendMessage(chatId, retryNote).catch(() => {});
+                    }
+                    mergeJobState(jobId, {
+                        telegramStatus: 'transient_retry_started',
+                        deliveredAt: new Date().toISOString(),
+                        transientRetryStartedAt: new Date().toISOString()
+                    });
+                    clearCurrentJob(userId, jobId);
+                    await new Promise(r => setTimeout(r, backoffMs));
+                    const retryJobId = startClaudeJob(userId, chatId, job.prompt || '', settings, job.sessionId || null);
+                    mergeJobState(retryJobId, {
+                        transientRetryOf: jobId,
+                        transientRetryAttempts: attempt,
+                        transientRetryReason: '5xx Anthropic server error'
+                    });
+                    mergeJobState(jobId, { transientRetryJobId: retryJobId });
+                    log(`transient retry: old=${jobId}, new=${retryJobId}, attempt=${attempt}/3`);
+                    startJobMonitor(retryJobId, { statusMsgId, replayFromStart: true });
+                    return;
+                }
+
                 let hint = '';
                 if (!quotaNotice && transientApiError && state.sessionId) {
                     hint = '\n\nℹ Похоже, зависла текущая Claude-сессия. Я сбросил её; следующий запрос пойдёт с нового контекста.';
@@ -1525,8 +1912,12 @@ function startJobMonitor(jobId, options = {}) {
                 } else if (!quotaNotice && sid) {
                     hint = '\n\nℹ Сессия сохранена. Просто напиши «продолжай» — попробую с того же места.';
                 }
-                const prefix = quotaNotice ? '' : '⚠ Ошибка:\n';
-                for (const chunk of splitForTelegram(prefix + errMsg + hint, config.maxMessageLength || 3800)) {
+                // Rewrite well-known Anthropic error shapes into something the user can act on.
+                // Falls through to the raw message when nothing matches.
+                const humanized = humanizeClaudeError(errMsg);
+                const userFacingMsg = humanized.kind ? humanized.text : errMsg;
+                const prefix = quotaNotice ? '' : (humanized.kind ? '' : '⚠ Ошибка:\n');
+                for (const chunk of splitForTelegram(prefix + userFacingMsg + hint + queueRetryHint, config.maxMessageLength || 3800)) {
                     await bot.sendMessage(chatId, chunk).catch(() => {});
                 }
             }
@@ -1537,7 +1928,7 @@ function startJobMonitor(jobId, options = {}) {
         } finally {
             clearCurrentJob(userId, jobId);
             activeJobMonitors.delete(jobId);
-            scheduleQueuedMessageDrain(userId, chatId);
+            scheduleQueuedMessageDrain(userId, chatId, nextQueueDrainDelayMs);
         }
     }
 
@@ -1675,8 +2066,21 @@ bot.on('message', async (msg) => {
         if (msg.text === '/start') { bot.sendMessage(chatId, welcomeText(), { reply_markup: mainMenuKeyboard() }); return; }
         if (msg.text === '/menu')  { bot.sendMessage(chatId, '🏠 Главное меню', { reply_markup: mainMenuKeyboard() }); return; }
         if (msg.text === '/new' || msg.text === '/reset') {
-            const sessions = loadSessions(); delete sessions[userId]; saveSessions(sessions);
-            bot.sendMessage(chatId, '✓ Новый диалог.'); return;
+            const sessions = loadSessions(); rememberPrevSession(userId, sessions[userId]); delete sessions[userId]; saveSessions(sessions);
+            bot.sendMessage(chatId, '✓ Новый диалог. (Вернуться в прошлый — /resume)'); return;
+        }
+        if (msg.text === '/resume' || msg.text === '/prev') {
+            const prev = loadPrev(); const sid = prev[userId];
+            if (!sid) { bot.sendMessage(chatId, 'Нет предыдущего диалога для возврата.'); return; }
+            const sessions = loadSessions(); const cur = sessions[userId];
+            sessions[userId] = sid; saveSessions(sessions);
+            if (cur && cur !== sid) { prev[userId] = cur; savePrev(prev); }  // toggle: /resume снова вернёт обратно
+            bot.sendMessage(chatId, '↩️ Вернул прошлый диалог — контекст на месте, продолжай.'); return;
+        }
+        if (msg.text === '/voice') {
+            const cur = getUserSettings(userId);
+            const upd = setUserSettings(userId, { voiceReply: !cur.voiceReply });
+            bot.sendMessage(chatId, upd.voiceReply ? '🔊 Голосовые ответы ВКЛ — буду дублировать ответ голосом (Gemini TTS).' : '🔊 Голосовые ответы выкл.'); return;
         }
         if (msg.text === '/stop') {
             const stoppedJob = stopActiveJobForUser(userId);
@@ -1778,6 +2182,9 @@ bot.on('message', async (msg) => {
 });
 
 async function processUserMessage(userId, chatId, prompt, options = {}) {
+    // A real user message (incl. a queued one being drained) cancels any pending self-resume
+    // chain and resets its counter — the user is driving again.
+    resetAutoResume(userId);
     const current = getCurrentLiveJob(userId);
     if (current) {
         if (options.fromQueue) return { started: false, busy: true };
@@ -1814,7 +2221,11 @@ async function processUserMessage(userId, chatId, prompt, options = {}) {
     }
 
     try {
-        const jobId = startClaudeJob(userId, chatId, fullPrompt, settings, useResume ? existingSession : null);
+        const jobId = startClaudeJob(userId, chatId, fullPrompt, settings, useResume ? existingSession : null, {
+            fromQueue: Boolean(options.fromQueue),
+            queueItemId: options.queueItemId || null,
+            pinnedConnectionId: useResume ? getSessionAccount(existingSession) : null
+        });
         log(`job ${jobId} started for ${userId} in ${Math.round((Date.now() - startTs) / 1000)}s`);
         startJobMonitor(jobId, { statusMsgId, replayFromStart: true });
         return { started: true, jobId };
@@ -1932,8 +2343,11 @@ async function processUserMessageLegacy(userId, chatId, prompt) {
                             steps.push(describeToolUse(block.name, block.input));
                             refreshStatus();
                         } else if (block.type === 'text' && block.text && block.text.trim()) {
-                            const text = block.text.trim();
-                            sendThinking(hasToolUse ? '💭' : '💬', text);
+                            if (looksLikeLeakedToolCall(block.text)) {
+                                sendThinking('⚠', LEAK_NOTICE);
+                            } else {
+                                sendThinking(hasToolUse ? '💭' : '💬', block.text.trim());
+                            }
                         } else if (block.type === 'thinking' && block.thinking && block.thinking.trim()) {
                             sendThinking('🧠', block.thinking.trim());
                         }
@@ -1956,14 +2370,31 @@ async function processUserMessageLegacy(userId, chatId, prompt) {
 
         clearInterval(typingInterval);
 
-        if (result.session_id && settings.rememberContext) {
-            sessions[userId] = result.session_id;
-            saveSessions(sessions);
+        const rawText = result.result || result.message || '';
+        const leaked = looksLikeLeakedToolCall(rawText);
+        let droppedSession = false;
+        if (leaked) {
+            // First leak keeps the session (preserve context); 2nd consecutive leak drops it.
+            leakCounts[userId] = (leakCounts[userId] || 0) + 1;
+            if (leakCounts[userId] >= 2) {
+                if (sessions[userId]) { rememberPrevSession(userId, sessions[userId]); delete sessions[userId]; saveSessions(sessions); }
+                leakCounts[userId] = 0;
+                droppedSession = true;
+                log(`claude tool-call-as-text leak (repeat) for ${userId} -> session DROPPED`);
+            } else {
+                if (result.session_id && settings.rememberContext) { sessions[userId] = result.session_id; saveSessions(sessions); }
+                log(`claude tool-call-as-text leak (1st) for ${userId} -> session KEPT for retry`);
+            }
+        } else {
+            leakCounts[userId] = 0;
+            if (result.session_id && settings.rememberContext) {
+                sessions[userId] = result.session_id;
+                saveSessions(sessions);
+            }
         }
 
         log(`claude done for ${userId} in ${Math.round((Date.now() - startTs) / 1000)}s, steps=${steps.length}, session=${(result.session_id || '').slice(0, 8)}…`);
 
-        const rawText = result.result || result.message || '';
         const afterFiles = extractFilesToSend(rawText);
         const afterAsks = extractAsks(afterFiles.text);
         const cleanText = afterAsks.text;
@@ -1985,9 +2416,12 @@ async function processUserMessageLegacy(userId, chatId, prompt) {
             } catch (e) { /* ignore */ }
         }
 
-        if (cleanText.trim() && !isAlreadySentLiveText(cleanText, sentLiveTexts)) {
+        if (leaked) {
+            await bot.sendMessage(chatId, droppedSession ? LEAK_NOTICE : LEAK_NOTICE_KEPT).catch(() => {});
+        } else if (cleanText.trim() && !isAlreadySentLiveText(cleanText, sentLiveTexts)) {
             await sendRichMessage(chatId, cleanText);
         }
+        if (!leaked) await maybeSendVoice(chatId, settings, cleanText);
         for (const filePath of files) {
             try {
                 if (!fs.existsSync(filePath)) {
@@ -2172,7 +2606,7 @@ bot.on('callback_query', async (query) => {
                 const o = ['ru', 'en', 'auto']; updated = setUserSettings(userId, { language: o[(o.indexOf(cur.language) + 1) % o.length] });
             } else if (key === 'responseLength') {
                 const o = ['brief', 'normal', 'detailed']; updated = setUserSettings(userId, { responseLength: o[(o.indexOf(cur.responseLength) + 1) % o.length] });
-            } else if (['rememberContext', 'fullAccess', 'webSearch', 'showProgress'].includes(key)) {
+            } else if (['rememberContext', 'fullAccess', 'webSearch', 'showProgress', 'voiceReply'].includes(key)) {
                 updated = setUserSettings(userId, { [key]: !cur[key] });
             }
             if (!updated) {

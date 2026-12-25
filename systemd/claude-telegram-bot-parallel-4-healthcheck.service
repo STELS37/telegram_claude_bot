@@ -1,0 +1,6 @@
+[Unit]
+Description=Healthcheck Claude Telegram Bot Parallel 4
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/claude-telegram-bot-parallel-4-healthcheck.sh

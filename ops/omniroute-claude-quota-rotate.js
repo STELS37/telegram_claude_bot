@@ -29,6 +29,40 @@ const FRESH_QUOTA_MAX_AGE_MS = numberEnv('CLAUDE_ROTATE_FRESH_QUOTA_MAX_AGE_MS',
 const REQUIRE_REAL_QUOTA = boolEnv('CLAUDE_ROTATE_REQUIRE_REAL_QUOTA', true);
 const ROUTE_LEASE_DIR = process.env.CLAUDE_ROUTE_LEASE_DIR || '/run/omniroute-claude-route-leases';
 
+// --- Adaptive reserve / "use-it-or-lose-it" burn ------------------------------------------
+// All knobs default to OFF, so the rotator behaves exactly as before until the env is set on
+// the rotate service. Rationale: quota that resets soon is wasted if unused, so as a window
+// approaches its reset we relax its reserve floor toward a small minimum (burn the otherwise-
+// wasted quota; it refills at reset). Each window has its own burn scaler [0..1] and its own
+// "gate" (how long before reset relaxation starts): SESSION in minutes, WEEKLY in hours.
+// Burning WEEKLY is only safe in the final stretch before that account's *own* weekly reset
+// (per-account next_reset_at, not a fixed Monday) — outside the gate weekly stays fully
+// protected. BURN_MIN_FLOOR keeps a small headroom so we never drive an account to a hard 0
+// (which would just fail at Anthropic). RESERVE_FALLBACK is a separate emergency-only graceful
+// degradation: when NOTHING is otherwise eligible, allow the best quota-only-blocked account
+// down to a hard minimum so the bot serves instead of hard-failing.
+const WASTE_BURN = Math.max(0, Math.min(1, numberEnv('CLAUDE_ROTATE_WASTE_BURN', 0)));
+const SESSION_RESET_GATE_MS = numberEnv('CLAUDE_ROTATE_RESET_GATE_MIN', 60) * 60 * 1000;
+const WEEKLY_WASTE_BURN = Math.max(0, Math.min(1, numberEnv('CLAUDE_ROTATE_WEEKLY_WASTE_BURN', 0)));
+const WEEKLY_RESET_GATE_MS = numberEnv('CLAUDE_ROTATE_WEEKLY_RESET_GATE_HOURS', 18) * 60 * 60 * 1000;
+const BURN_MAX = numberEnv('CLAUDE_ROTATE_BURN_MAX', 60); // max burn-priority points per window at burn=1
+const BURN_MIN_FLOOR = numberEnv('CLAUDE_ROTATE_BURN_MIN_FLOOR', 5); // never relax a floor below this
+// Burn targets (an account inside a reset gate with quota above floor) may carry this many
+// concurrent job leases instead of the usual 1, so several bots can drain the about-to-reset
+// quota in parallel. Default 1 = classic one-job-per-account. Soft cap (priority-based, ~1min
+// granularity): brief bursts can exceed it. Keep small — Anthropic rate-limits per account.
+const BURN_MAX_LEASES = Math.max(1, Math.floor(numberEnv('CLAUDE_ROTATE_BURN_MAX_LEASES', 1)));
+const RESERVE_FALLBACK_ENABLED = boolEnv('CLAUDE_ROTATE_RESERVE_FALLBACK', false);
+const RESERVE_FALLBACK_SESSION_FLOOR = numberEnv('CLAUDE_ROTATE_RESERVE_FALLBACK_FLOOR', 15);
+const RESERVE_FALLBACK_WEEKLY_FLOOR = numberEnv('CLAUDE_ROTATE_RESERVE_FALLBACK_WEEKLY_FLOOR', 10);
+
+// Per-window burn parameters (scaler + gate). Non-burn windows return burn=0 (no-op).
+function windowBurnParams(windowKey) {
+  if (windowKey === SESSION_WINDOW) return { burn: WASTE_BURN, gateMs: SESSION_RESET_GATE_MS };
+  if (windowKey === WEEKLY_WINDOW) return { burn: WEEKLY_WASTE_BURN, gateMs: WEEKLY_RESET_GATE_MS };
+  return { burn: 0, gateMs: 0 };
+}
+
 function numberEnv(name, fallback) {
   const value = Number(process.env[name]);
   return Number.isFinite(value) ? value : fallback;
@@ -101,6 +135,20 @@ const THRESHOLDS = {
   [SESSION_WINDOW]: numberEnv('CLAUDE_ROTATE_SESSION_MIN_REMAINING', DEFAULT_SESSION_MIN_REMAINING),
   [WEEKLY_WINDOW]: numberEnv('CLAUDE_ROTATE_WEEKLY_MIN_REMAINING', DEFAULT_WEEKLY_MIN_REMAINING),
 };
+
+// Reset-aware reserve floor (SESSION or WEEKLY): as the window's reset approaches, the floor
+// relaxes from baseFloor toward BURN_MIN_FLOOR so the about-to-be-wasted quota gets used (it
+// refills at reset). No-op when that window's burn scaler is 0, or when reset time is
+// unknown/passed/outside the gate. Weekly uses the account's own next_reset_at (not a fixed day).
+function effectiveFloor(windowKey, baseFloor, resetMs, nowMs) {
+  if (baseFloor === null || baseFloor === undefined) return baseFloor;
+  const { burn, gateMs } = windowBurnParams(windowKey);
+  if (burn <= 0 || !(gateMs > 0)) return baseFloor;
+  if (resetMs === null || resetMs <= nowMs) return baseFloor;
+  const frac = Math.max(0, Math.min(1, (resetMs - nowMs) / gateMs)); // 1 far → 0 at reset
+  const floor = baseFloor * (1 - burn * (1 - frac));
+  return Math.max(Math.min(baseFloor, BURN_MIN_FLOOR), roundPercent(floor));
+}
 
 function loadDb() {
   const Database = require(path.join(PROJECT, 'node_modules/better-sqlite3'));
@@ -334,6 +382,12 @@ function inactiveClaudeReason(conn) {
   if (code === 'invalid_grant' || type === 'invalid_grant') {
     return 'провайдер отклонил refresh token (invalid_grant); нужен свежий full OAuth импорт';
   }
+  if (code === 'oauth_org_blocked' || type === 'oauth_org_blocked') {
+    return 'Anthropic запретил OAuth для организации (403); токен жив, но API недоступен — проверь org в console.anthropic.com';
+  }
+  if (code === 'org_disabled' || type === 'org_disabled') {
+    return 'Anthropic отключил организацию (400 "organization has been disabled") — аккаунт забанен/недоступен, нужна замена';
+  }
   if (code === 'invalid_auth_credentials') {
     if (accessOnly || !hasRefresh) {
       return 'Claude Code отклонил access-only credentials (401); нет refresh token и реальных лимитов';
@@ -434,7 +488,8 @@ function pickWindowStatus(snapshotRow, cacheEntry, windowKey, nowMs) {
 
   candidates.sort((a, b) => b.observedMs - a.observedMs);
   const picked = candidates[0];
-  const thresholdRemaining = THRESHOLDS[windowKey];
+  const baseThreshold = THRESHOLDS[windowKey];
+  const thresholdRemaining = effectiveFloor(windowKey, baseThreshold, picked.resetMs, nowMs);
   const thresholdReached =
     picked.remaining !== null &&
     thresholdRemaining !== null &&
@@ -459,6 +514,7 @@ function pickWindowStatus(snapshotRow, cacheEntry, windowKey, nowMs) {
     real: false,
     realQuotaProblem: null,
     thresholdRemaining,
+    baseThreshold,
     thresholdReached,
   };
 }
@@ -535,18 +591,43 @@ function staleQuotaPenalty(session, weekly) {
   return 0;
 }
 
+function windowBurnScore(status, windowKey, nowMs) {
+  // Points for using quota in ONE window that would otherwise be wasted at its reset: sooner
+  // reset + more quota above the (effective) floor => higher. Gated per window (session minutes,
+  // weekly hours). Weighted strong enough that an about-to-reset account with real headroom is
+  // preferred over a fuller one whose quota is not at risk yet.
+  const { burn, gateMs } = windowBurnParams(windowKey);
+  if (burn <= 0 || !(gateMs > 0) || !status || status.stale || status.veryStale) return 0;
+  const resetMs = parseDateMs(status.resetAt);
+  if (resetMs === null || resetMs <= nowMs) return 0;
+  const timeLeft = resetMs - nowMs;
+  if (timeLeft >= gateMs) return 0;
+  const imminence = 1 - timeLeft / gateMs;                          // 0 far → 1 at reset
+  const floor = Number.isFinite(status.thresholdRemaining) ? status.thresholdRemaining : 0;
+  const above = Math.max(0, (Number(status.remaining) || 0) - floor); // % that would be wasted
+  return burn * imminence * Math.min(1, above / 30) * BURN_MAX;
+}
+
+function burnUrgencyScore(session, weekly, nowMs) {
+  // Sum of both windows: an account near either reset with unused quota is an urgent burn
+  // target; near both => doubly so. Weekly is the bigger prize but only safe near its own reset.
+  return roundPercent(windowBurnScore(session, SESSION_WINDOW, nowMs) + windowBurnScore(weekly, WEEKLY_WINDOW, nowMs));
+}
+
 function buildRotationScore(conn, session, weekly, headroomScore, ownQuotaMarker, nowMs) {
   const recencyScore = useRecencyScore(conn, nowMs);
   const resetScore = freshResetScore(session, weekly, ownQuotaMarker);
+  const burnScore = burnUrgencyScore(session, weekly, nowMs);
   const consecutiveUseCount = Number(conn.consecutive_use_count || 0);
   const consecutivePenalty = Math.min(30, consecutiveUseCount * 8);
   const priorityPenalty = Math.max(0, Number(conn.priority || 0)) * 0.03;
   const stalePenalty = staleQuotaPenalty(session, weekly);
-  const rotationScore = headroomScore + recencyScore + resetScore - consecutivePenalty - priorityPenalty - stalePenalty;
+  const rotationScore = headroomScore + recencyScore + resetScore + burnScore - consecutivePenalty - priorityPenalty - stalePenalty;
   return {
     rotationScore: roundPercent(rotationScore),
     recencyScore,
     resetScore,
+    burnScore,
     consecutivePenalty,
     priorityPenalty: roundPercent(priorityPenalty),
     stalePenalty,
@@ -563,7 +644,11 @@ function analyzeConnection(conn, snapshots, caches, nowMs, leasesByConnection = 
   const rateLimitedMs = parseDateMs(conn.rate_limited_until);
   const externallyRateLimited = rateLimitedMs !== null && rateLimitedMs > nowMs && !ownQuotaMarker;
   const activeLeases = leasesByConnection.get(conn.id) || [];
-  const leaseBlocked = activeLeases.length > 0;
+  // Burn targets may run up to BURN_MAX_LEASES concurrent jobs so parallel bots drain the
+  // about-to-reset quota faster; everyone else stays at one job per account (spread load).
+  const isBurnTarget = windowBurnScore(session, SESSION_WINDOW, nowMs) > 0 || windowBurnScore(weekly, WEEKLY_WINDOW, nowMs) > 0;
+  const maxLeases = isBurnTarget ? BURN_MAX_LEASES : 1;
+  const leaseBlocked = activeLeases.length >= maxLeases;
 
   const reasons = [];
   if (REQUIRE_REAL_QUOTA) {
@@ -626,6 +711,8 @@ function analyzeConnection(conn, snapshots, caches, nowMs, leasesByConnection = 
     externallyRateLimited,
     leaseBlocked,
     activeLeaseCount: activeLeases.length,
+    burnTarget: isBurnTarget,
+    maxLeases,
     blockUntil: blockUntilMs === null ? null : iso(blockUntilMs),
     ownQuotaMarker,
     authMethod: isLongLivedAccessOnly(conn) ? 'long_lived_access_token' : 'oauth_refresh',
@@ -779,7 +866,34 @@ function rotateClaudeConnections(db, options = {}) {
   const snapshots = latestQuotaSnapshots(db);
   const caches = providerLimitsCache(db);
   const statuses = connections.map((conn) => analyzeConnection(conn, snapshots, caches, nowMs, activeLeases));
-  const selected = buildPriorityPlan(statuses);
+  let selected = buildPriorityPlan(statuses);
+
+  // Emergency graceful degradation: if NOTHING is eligible under the normal (already
+  // reset-aware) reserve, rather than hard-fail with "no quota-eligible", let the single best
+  // quota-only-blocked account through, down to a hard minimum it must still clear. Auth/lease/
+  // token blocks are never bypassed. Off by default (RESERVE_FALLBACK_ENABLED=false).
+  let fallbackUsed = false;
+  if (!selected && RESERVE_FALLBACK_ENABLED) {
+    const candidates = statuses.filter((s) =>
+      s.reasons.length > 0 &&
+      s.reasons.every((r) => r.includes('remaining')) &&
+      (Number(s.session && s.session.remaining) || 0) >= RESERVE_FALLBACK_SESSION_FLOOR &&
+      (Number(s.weekly && s.weekly.remaining) || 0) >= RESERVE_FALLBACK_WEEKLY_FLOOR
+    );
+    if (candidates.length) {
+      candidates.sort((a, b) => b.score - a.score || b.rotationScore - a.rotationScore);
+      const pick = candidates[0];
+      pick.eligible = true;
+      pick.quotaBlocked = false;
+      pick.blockUntil = null;
+      pick.fallbackRelaxed = true;
+      pick.reasons = pick.reasons.concat(
+        `[fallback] reserve relaxed for availability (session ${pick.session.remaining}%, weekly ${pick.weekly.remaining}%)`
+      );
+      selected = buildPriorityPlan(statuses);
+      fallbackUsed = true;
+    }
+  }
 
   if (options.apply !== false) {
     applyPlan(db, statuses, nowMs);
@@ -799,7 +913,15 @@ function rotateClaudeConnections(db, options = {}) {
       requireRealQuota: REQUIRE_REAL_QUOTA,
       freshQuotaMaxAgeMinutes: Math.round(FRESH_QUOTA_MAX_AGE_MS / 60000),
       activeLeaseCount: Array.from(activeLeases.values()).reduce((total, items) => total + items.length, 0),
+      wasteBurn: WASTE_BURN,
+      resetGateMinutes: Math.round(SESSION_RESET_GATE_MS / 60000),
+      weeklyWasteBurn: WEEKLY_WASTE_BURN,
+      weeklyResetGateHours: Math.round(WEEKLY_RESET_GATE_MS / 3600000),
+      burnMinFloor: BURN_MIN_FLOOR,
+      reserveFallbackEnabled: RESERVE_FALLBACK_ENABLED,
+      reserveFallbackFloor: RESERVE_FALLBACK_ENABLED ? { session: RESERVE_FALLBACK_SESSION_FLOOR, weekly: RESERVE_FALLBACK_WEEKLY_FLOOR } : null,
     },
+    fallbackUsed,
     selected: selected
       ? {
           id: selected.id,

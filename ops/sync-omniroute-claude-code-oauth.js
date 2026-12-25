@@ -19,6 +19,7 @@ const BOT_ROOT = '/a0/usr/projects/telegram_claude_bot';
 const ROUTE_LEASE_DIR = process.env.CLAUDE_ROUTE_LEASE_DIR || '/run/omniroute-claude-route-leases';
 const REFRESH_BEFORE_MS = 2 * 60 * 60 * 1000;
 const LONG_LIVED_EXPIRY_BUFFER_MS = 5 * 60 * 1000;
+const REFRESH_COOLDOWN_MS = 60 * 1000;
 const FORCE = process.argv.includes('--force');
 const QUIET = process.argv.includes('--quiet');
 const REFRESH_ALL = process.argv.includes('--refresh-all');
@@ -173,7 +174,7 @@ function clearSyncedClaudeAuth() {
 
 function recoverBotRunCredentials() {
   if (!fs.existsSync(IMPORT_PATH) || !fs.existsSync(BOT_ROOT)) return { ok: true, skipped: true, reason: 'import script or bot root missing' };
-  const find = spawnSync('find', [BOT_ROOT, '-path', '*/home/.claude/.omniroute-sync.json', '-type', 'f', '-mtime', '-14', '-print0'], {
+  const find = spawnSync('find', [BOT_ROOT, '-path', '*/home/.claude/.omniroute-sync.json', '-type', 'f', '-mtime', '-3', '-print0'], {
     stdio: ['ignore', 'pipe', 'pipe'],
     timeout: 30 * 1000,
   });
@@ -181,11 +182,26 @@ function recoverBotRunCredentials() {
     return { ok: false, error: find.error ? find.error.message : (find.stderr || '').toString('utf8').slice(-500) };
   }
   const metas = (find.stdout || Buffer.alloc(0)).toString('utf8').split('\0').filter(Boolean);
-  let checked = 0;
-  let imported = 0;
+  // Dedupe by connectionId: only the freshest sync file per account holds the newest
+  // refresh_token. Older files are no-ops the import script skips anyway, but each
+  // spawn costs ~80ms — at 200+ files this held the shared lock ~20s and could stall
+  // bot jobs waiting on it. Importing one freshest file per account drops it to <1s.
+  const freshestByConn = new Map();
   for (const meta of metas) {
     const home = meta.slice(0, -'/.claude/.omniroute-sync.json'.length);
     if (!home || !fs.existsSync(path.join(home, '.claude', '.credentials.json'))) continue;
+    let connId, mtime;
+    try {
+      connId = JSON.parse(fs.readFileSync(meta, 'utf8')).connectionId;
+      if (!connId) continue;
+      mtime = fs.statSync(meta).mtimeMs;
+    } catch { continue; }
+    const prev = freshestByConn.get(connId);
+    if (!prev || mtime > prev.mtime) freshestByConn.set(connId, { home, mtime });
+  }
+  let checked = 0;
+  let imported = 0;
+  for (const { home } of freshestByConn.values()) {
     checked += 1;
     const result = spawnSync(process.execPath, [IMPORT_PATH, '--home', home, '--quiet'], {
       cwd: PROJECT,
@@ -195,7 +211,7 @@ function recoverBotRunCredentials() {
     });
     if (!result.error && result.status === 0) imported += 1;
   }
-  return { ok: true, checked, imported };
+  return { ok: true, checked, imported, scanned: metas.length };
 }
 
 function liveRouteLeaseConnectionIds() {
@@ -216,8 +232,23 @@ function liveRouteLeaseConnectionIds() {
   return ids;
 }
 
+function claudeCodeJobsActive() {
+  // A running Claude Code job refreshes its own isolated credentials copy. A fleet
+  // refresh here would rotate the same refresh_token in parallel and invalidate one
+  // of the two copies (invalid_grant). Skip fleet refresh while any job is alive.
+  try {
+    const res = spawnSync('pgrep', ['-af', '/usr/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe|/a0/usr/projects/telegram_claude_bot/claude-runner.js'], {
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 5000,
+    });
+    return res.status === 0 && Boolean((res.stdout || '').toString('utf8').trim());
+  } catch {
+    return false;
+  }
+}
+
 function refreshableClaudeRows(db) {
-  const fields = 'id, name, access_token, refresh_token, expires_at, scope, provider_specific_data';
+  const fields = 'id, name, access_token, refresh_token, expires_at, expires_in, scope, provider_specific_data';
   return db.prepare(`SELECT ${fields} FROM provider_connections WHERE provider = 'claude' AND (is_active = 1 OR (refresh_token IS NOT NULL AND COALESCE(error_code, '') NOT IN ('invalid_grant', 'invalid_auth_credentials') AND COALESCE(test_status, '') != 'expired')) ORDER BY is_active DESC, priority ASC, updated_at DESC`).all();
 }
 
@@ -238,6 +269,17 @@ async function refreshConnectionTokens(db, row, options = {}) {
   }
   if (!options.force && accessToken && Number.isFinite(remainingMs) && remainingMs >= REFRESH_BEFORE_MS) {
     return { id: row.id, name: row.name || null, ok: true, refreshed: false, remainingSeconds: Math.round(remainingMs / 1000) };
+  }
+  // Cooldown: if expires_at says we just refreshed (within REFRESH_COOLDOWN_MS),
+  // skip — another refresher (OmniRoute reactive 401, Claude Code internal) likely
+  // rotated the refresh_token a moment ago and our DB row may not see it yet.
+  if (!options.force && Number.isFinite(expiresAtMs)) {
+    const expiresInSec = Number(row.expires_in || 28800);
+    const lastRefreshMs = expiresAtMs - expiresInSec * 1000;
+    const sinceLastRefreshMs = Date.now() - lastRefreshMs;
+    if (Number.isFinite(sinceLastRefreshMs) && sinceLastRefreshMs >= 0 && sinceLastRefreshMs < REFRESH_COOLDOWN_MS) {
+      return { id: row.id, name: row.name || null, ok: true, skipped: true, reason: 'refresh cooldown', sinceLastRefreshSec: Math.round(sinceLastRefreshMs / 1000) };
+    }
   }
 
   let tokens;
@@ -427,7 +469,13 @@ function selectConnection(db) {
     const { rotateClaudeConnections } = require(ROTATOR_PATH);
     const selection = rotateClaudeConnections(db, { apply: true });
     if (!selection.selected) {
-      throw new Error(`No quota-eligible OmniRoute Claude connection found; thresholds=${JSON.stringify(selection.thresholds)}`);
+      // When nothing is eligible, surface accounts that need a human action so the
+      // operator knows what to fix instead of just seeing a quota wall.
+      const tosPending = db.prepare("SELECT name FROM provider_connections WHERE provider='claude' AND error_code='tos_pending'").all().map(r => r.name).filter(Boolean);
+      const tosHint = tosPending.length
+        ? ` | needs ToS acceptance at claude.ai (login as each, accept new Consumer Terms/Privacy Policy): ${tosPending.join(', ')}`
+        : '';
+      throw new Error(`No quota-eligible OmniRoute Claude connection found; thresholds=${JSON.stringify(selection.thresholds)}${tosHint}`);
     }
     const row = db.prepare(`SELECT ${fields} FROM provider_connections WHERE id = ?`).get(selection.selected.id);
     if (!row) throw new Error(`Selected Claude connection disappeared: ${selection.selected.id}`);
@@ -453,7 +501,9 @@ function selectConnection(db) {
   const recovery = recoverBotRunCredentials();
   if (ALLOW_ESTIMATED_LONG_LIVED_QUOTA) seedLongLivedLimitCache();
   const db = loadDb();
-  const fleetRefresh = await refreshAllExpiringClaudeConnections(db, { force: FORCE && REFRESH_ALL });
+  const fleetRefresh = claudeCodeJobsActive()
+    ? { ok: true, checked: 0, refreshed: 0, failed: 0, skipped: 0, skippedReason: 'active Claude Code jobs' }
+    : await refreshAllExpiringClaudeConnections(db, { force: FORCE && REFRESH_ALL });
   if (REFRESH_ALL) {
     log({ ok: true, mode: 'refresh-all', recovery, fleetRefresh });
     return;

@@ -29,3 +29,14 @@ config.json
 # config-linux.json и config-linux-parallel.json остаются в индексе как шаблоны с PASTE_-заглушкой;
 # рабочий токен всё равно приходит из /etc/claude-telegram-bot*.env (bot.js:39 перекрывает конфиг).
 config-linux-parallel-[0-9]*.json
+
+# Runtime session/account state & local tooling (added by BL-011)
+prev-sessions-*.json
+session-accounts-*.json
+.codegraph/
+.codegraphrc.json
+*.bak
+*.bak-*
+*.bak.*
+# Local Windows/incogniton warm scripts with secrets & debug PNGs
+ops/incogniton-warm/

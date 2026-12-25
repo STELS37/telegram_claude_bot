@@ -1,0 +1,14 @@
+[Unit]
+Description=Warm up sleeping Claude OAuth quota snapshots
+Wants=network-online.target omniroute.service
+After=network-online.target omniroute.service
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/a0/usr/projects/omniroute
+ExecStart=/usr/bin/node /usr/local/sbin/claude-quota-warmup.js --quiet
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+TimeoutStartSec=180

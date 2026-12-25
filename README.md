@@ -96,3 +96,15 @@ Do not commit:
 - `sessions*.json`;
 - `user-settings*.json`;
 - logs, uploads, and crash dumps.
+
+## Documentation
+
+See `docs/`:
+- [`ARCHITECTURE.md`](docs/ARCHITECTURE.md) — fleet (linux/linux2–5), bot.js → claude-runner → claude.exe
+  launch flow, isolated homes, configs, model (`claude-opus-4-8[1m]`).
+- [`OMNIROUTE-CLAUDE-INTEGRATION.md`](docs/OMNIROUTE-CLAUDE-INTEGRATION.md) — how sessions borrow Claude
+  OAuth accounts from the OmniRoute pool, and the **per-account IPv6 egress wrapper**
+  (`/usr/local/sbin/claude-egress-wrap.js`) so each session leaves from its account's own IPv6.
+
+OmniRoute operations (keys, upgrades, per-account IPv6, Claude pool, rate-limit shield):
+`/a0/usr/projects/omniroute/docs/OPERATIONS.md`.

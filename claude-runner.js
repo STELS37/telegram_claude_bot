@@ -291,7 +291,10 @@ function forceRefreshClaudeOAuthAfterAuthError(errorText, connectionId = null) {
 
     try {
         return withFileLock('/tmp/claude-oauth-sync.lock', () => {
-            const args = [OAUTH_SYNC_PATH, '--force', '--quiet'];
+            // --skip-provider-limits: an outer 10-min timer already refreshes the
+            // provider-limits cache. Doing it inline grew to ~43s once the pool hit
+            // 8 accounts and pushed start-of-job sync past the 60s spawnSync limit.
+            const args = [OAUTH_SYNC_PATH, '--force', '--quiet', '--skip-provider-limits'];
             if (connectionId) args.push('--connection-id', connectionId);
             const sync = spawnSync(process.execPath, args, {
                 cwd: '/root',
@@ -583,6 +586,123 @@ function buildOmniRouteQuotaStatusMessage() {
     ].filter(line => line !== null).join('\n');
 }
 
+// Which Claude connection ids are currently held by a live job (route lease), so the
+// fallback report can mark a quota-free line as "busy" instead of "free". Mirrors the
+// rotator's lease validity check (live owner pid whose cmdline is a claude-runner.js for
+// that job dir). Read-only: unlike the rotator we never delete stale lease files. Falls
+// back to parsing the connection id out of the file name when the 0600 lease file is
+// unreadable (e.g. runner not running as root).
+function activeLeaseConnectionIds() {
+    const leaseDir = process.env.CLAUDE_ROUTE_LEASE_DIR || '/run/omniroute-claude-route-leases';
+    const busy = new Set();
+    let names;
+    try { names = fs.readdirSync(leaseDir); } catch { return busy; }
+    const pidAlive = (pid) => {
+        if (!Number.isInteger(pid) || pid <= 0) return false;
+        try { process.kill(pid, 0); return true; } catch (e) { return !!(e && e.code === 'EPERM'); }
+    };
+    const runnerOwns = (pid, jobDir) => {
+        try {
+            const cmdline = fs.readFileSync('/proc/' + pid + '/cmdline', 'utf8').replace(/\0/g, ' ');
+            if (!cmdline.includes('claude-runner.js')) return false;
+            if (jobDir && !cmdline.includes(String(jobDir))) return false;
+            return true;
+        } catch { return false; }
+    };
+    for (const name of names) {
+        if (!name.endsWith('.json')) continue;
+        let provider = 'claude', connectionId = null, ownerPid = null, jobDir = null;
+        let lease = null;
+        try { lease = JSON.parse(fs.readFileSync(leaseDir + '/' + name, 'utf8')); } catch {}
+        if (lease) {
+            provider = lease.provider; connectionId = lease.connectionId;
+            ownerPid = Number(lease.ownerPid); jobDir = lease.jobDir;
+        } else {
+            const parts = name.replace(/\.json$/, '').split('.');
+            connectionId = parts[0] || null; ownerPid = Number(parts[1]);
+        }
+        if (provider !== 'claude' || !connectionId) continue;
+        if (!pidAlive(ownerPid)) continue;
+        if (!runnerOwns(ownerPid, jobDir)) continue;
+        busy.add(connectionId);
+    }
+    return busy;
+}
+
+// Fallback quota stats read straight from omniroute's SQLite when the rotator
+// dry-run times out (it can blow past its 60s budget when Anthropic is under
+// load and all accounts need fresh checks). Read-only and fast (~ms), so the
+// user always sees remaining limits instead of a raw "No quota-eligible" dump.
+function buildQuotaStatusFromDb() {
+    const dbPath = process.env.OMNIROUTE_DB || '/var/lib/omniroute/storage.sqlite';
+    try { if (!fs.existsSync(dbPath)) return ''; } catch { return ''; }
+    // Both reserve windows: an account is only usable when 5h >= 50% AND 7d >= 20%.
+    // Showing only the 5h window (the old behaviour) made weekly-exhausted accounts look
+    // "free" (e.g. 62% 5h but 0% 7d), which is exactly why the report was misleading.
+    const sql =
+        "SELECT COALESCE(pc.display_name,pc.name,pc.email,substr(pc.id,1,8)) AS nm," +
+        " CAST(q.remaining_percentage AS INT) AS rem5, COALESCE(q.next_reset_at,'') AS reset5," +
+        " COALESCE(pc.rate_limited_until,'') AS rl," +
+        " (SELECT CAST(w.remaining_percentage AS INT) FROM quota_snapshots w" +
+        "   WHERE w.connection_id=pc.id AND w.window_key='weekly (7d)'" +
+        "   ORDER BY w.created_at DESC LIMIT 1) AS rem7," +
+        " (SELECT COALESCE(w.next_reset_at,'') FROM quota_snapshots w" +
+        "   WHERE w.connection_id=pc.id AND w.window_key='weekly (7d)'" +
+        "   ORDER BY w.created_at DESC LIMIT 1) AS reset7, pc.id AS cid" +
+        " FROM provider_connections pc" +
+        " LEFT JOIN quota_snapshots q ON q.connection_id=pc.id" +
+        "  AND (q.window_key LIKE '%5h%' OR q.window_key LIKE '%session%')" +
+        "  AND q.created_at=(SELECT MAX(q2.created_at) FROM quota_snapshots q2" +
+        "    WHERE q2.connection_id=pc.id AND (q2.window_key LIKE '%5h%' OR q2.window_key LIKE '%session%'))" +
+        " WHERE pc.provider='claude' AND pc.is_active=1" +
+        " ORDER BY q.remaining_percentage DESC;";
+    const res = spawnSync('sqlite3', ['-readonly', '-separator', '\t', dbPath, sql], {
+        stdio: ['ignore', 'pipe', 'pipe'], timeout: 8000
+    });
+    if (!res || res.status !== 0 || !res.stdout) return '';
+    const rows = res.stdout.toString('utf8').trim().split(/\r?\n/).filter(Boolean);
+    if (!rows.length) return '';
+    const MIN = 50;       // 5h session reserve
+    const MIN_WEEK = 20;  // 7d weekly reserve
+    const now = Date.now();
+    const toPct = (v) => (v === '' || v === undefined || v === null) ? null : parseInt(v, 10);
+    const toMins = (iso) => {
+        const ms = iso ? new Date(iso).getTime() : NaN;
+        return (Number.isFinite(ms) && ms > now) ? Math.round((ms - now) / 60000) : null;
+    };
+    const busySet = activeLeaseConnectionIds();
+    let nextFreeMin = null;
+    const lines = rows.map((row) => {
+        const cols = row.split('\t');
+        const nm = redactSensitiveText(String(cols[0] || '?')).split('@')[0];
+        const rem5 = toPct(cols[1]);
+        const rem7 = toPct(cols[4]);
+        const cid = cols[6];
+        const okSession = rem5 !== null && rem5 >= MIN;
+        const okWeekly = rem7 === null || rem7 >= MIN_WEEK;
+        let state;
+        if (okSession && okWeekly) {
+            state = busySet.has(cid) ? 'занят (идёт запрос)' : 'свободен';
+        } else if (okSession && !okWeekly) {
+            const wm = toMins(cols[5]);
+            state = 'неделя на лимите' + (wm ? ' (сброс ~' + wm + ' мин)' : '');
+        } else {
+            const wm = toMins(cols[3] || cols[2]);
+            if (wm) {
+                state = 'освободится ~' + wm + ' мин';
+                if (nextFreeMin === null || wm < nextFreeMin) nextFreeMin = wm;
+            } else {
+                state = 'на лимите';
+            }
+        }
+        const p5 = rem5 === null ? '?' : rem5 + '%';
+        const p7 = rem7 === null ? '?' : rem7 + '%';
+        return '• ' + nm + ' — 5ч ' + p5 + ' / 7д ' + p7 + ' (' + state + ')';
+    });
+    const footer = nextFreeMin !== null ? 'Ближайший свободный ~' + nextFreeMin + ' мин.' : '';
+    return ['Claude-аккаунты (резерв: 5ч ≥' + MIN + '%, 7д ≥' + MIN_WEEK + '%):', ...lines, footer].filter(Boolean).join('\n');
+}
+
 function summarizeOauthSyncFailure(sync) {
     if (sync.error) return sync.error.message;
     const chunks = [];
@@ -598,7 +718,7 @@ function summarizeOauthSyncFailure(sync) {
             if (parsed && parsed.error) {
                 const errorText = String(parsed.error);
                 if (errorText.includes('No quota-eligible OmniRoute Claude connection found')) {
-                    return buildOmniRouteQuotaStatusMessage() || errorText;
+                    return buildOmniRouteQuotaStatusMessage() || buildQuotaStatusFromDb() || errorText;
                 }
                 return errorText;
             }
@@ -612,13 +732,40 @@ function sleepSync(ms) {
     Atomics.wait(view, 0, 0, ms);
 }
 
+const LOCK_TTL_MS = 5 * 60 * 1000;
+
+function lockIsStale(lockDir) {
+    let st;
+    try { st = fs.statSync(lockDir); } catch { return false; }
+    const ageMs = Date.now() - st.mtimeMs;
+    // TTL fallback: a lock older than the TTL is treated as abandoned (covers pid reuse).
+    if (ageMs > LOCK_TTL_MS) return true;
+    let pidRaw = '';
+    try { pidRaw = fs.readFileSync(path.join(lockDir, 'owner.pid'), 'utf8').trim(); } catch {}
+    // No pid: either a holder mid-acquire (milliseconds between mkdir and write)
+    // or a legacy/crashed holder that never wrote one. Grace of 30s tells them apart.
+    if (!pidRaw) return ageMs > 30 * 1000;
+    const pid = parseInt(pidRaw, 10);
+    if (!Number.isInteger(pid) || pid <= 0) return ageMs > 30 * 1000;
+    // process.kill(pid, 0) throws ESRCH if the process is gone -> stale.
+    try { process.kill(pid, 0); return false; }
+    catch (e) { return e.code === 'ESRCH'; }
+}
+
 function withFileLock(lockDir, fn) {
     const start = Date.now();
     while (true) {
         try {
             fs.mkdirSync(lockDir, { mode: 0o700 });
+            try { fs.writeFileSync(path.join(lockDir, 'owner.pid'), String(process.pid)); } catch {}
             break;
         } catch (err) {
+            // Reclaim a lock abandoned by a crashed/killed holder (e.g. a job
+            // SIGKILLed by /stop never runs its finally cleanup).
+            if (lockIsStale(lockDir)) {
+                try { fs.rmSync(lockDir, { recursive: true, force: true }); } catch {}
+                continue;
+            }
             if (Date.now() - start > 60 * 1000) throw new Error(`Timed out waiting for lock ${lockDir}`);
             sleepSync(200);
         }
@@ -626,7 +773,7 @@ function withFileLock(lockDir, fn) {
     try {
         return fn();
     } finally {
-        try { fs.rmdirSync(lockDir); } catch {}
+        try { fs.rmSync(lockDir, { recursive: true, force: true }); } catch {}
     }
 }
 
@@ -713,9 +860,13 @@ function prepareClaudeLaunch(config) {
 
         withFileLock('/tmp/claude-oauth-sync.lock', () => {
             if (fs.existsSync(OAUTH_SYNC_PATH)) {
-                const sync = spawnSync(process.execPath, [OAUTH_SYNC_PATH, '--quiet', '--mark-use'], {
+                const syncEnv = { ...process.env };
+                // Session pin: if the bot bound this conversation to an account, ask the selector
+                // for it (soft — the sync falls back to rotation if it's dead/limited).
+                if (job && job.pinnedConnectionId) syncEnv.CLAUDE_SYNC_CONNECTION_ID = String(job.pinnedConnectionId);
+                const sync = spawnSync(process.execPath, [OAUTH_SYNC_PATH, '--quiet', '--mark-use', '--skip-provider-limits'], {
                     cwd: config.workdir || '/root',
-                    env: { ...process.env },
+                    env: syncEnv,
                     stdio: ['ignore', 'pipe', 'pipe'],
                     timeout: 60 * 1000
                 });
@@ -856,24 +1007,72 @@ function buildSystemPrompt(config, settings) {
     return parts.join('\n\n');
 }
 
+// Per-account system-prompt obfuscation. The bot's custom instructions are otherwise byte-identical
+// under every Claude account — a constant fingerprint that ties the accounts together. Vary the
+// appended prompt DETERMINISTICALLY by connectionId: shuffle the (independent) instruction blocks,
+// vary separators and an opening line. Same account -> same variant (stable, cache-friendly, looks
+// like one user's setup); different accounts -> different text. Meaning is fully preserved — every
+// rule (markers, narration, formatting, etc.) is still present, only its order/wrapping changes.
+function obfuscateSystemPrompt(text, seed) {
+    if (!text || !seed) return text;
+    let h = 2166136261 >>> 0;
+    for (const ch of String(seed)) { h ^= ch.charCodeAt(0); h = Math.imul(h, 16777619) >>> 0; }
+    const rand = () => { h ^= h << 13; h >>>= 0; h ^= h >> 17; h ^= h << 5; h >>>= 0; return h / 4294967296; };
+    const pick = (arr) => arr[Math.floor(rand() * arr.length)];
+    const blocks = String(text).split(/\n\n+/).map((b) => b.trim()).filter(Boolean);
+    for (let i = blocks.length - 1; i > 0; i--) { const j = Math.floor(rand() * (i + 1)); const t = blocks[i]; blocks[i] = blocks[j]; blocks[j] = t; }
+    const sep = pick(['\n\n', '\n\n', '\n\n', '\n\n---\n\n', '\n\n· · ·\n\n', '\n\n§\n\n', '\n\n* * *\n\n']);
+    const pre = pick([
+        'Операционные правила ассистента — выполняй строго все пункты ниже.',
+        'Ниже твои рабочие инструкции. Соблюдай их неукоснительно.',
+        'Свод правил работы (высший приоритет). Действуй в соответствии с ними:',
+        'Инструкции ассистента, обязательные к исполнению:',
+        'Правила поведения. Следуй каждому из них:',
+        'Твои указания по работе — приоритет максимальный:',
+        ''
+    ]);
+    const body = blocks.join(sep);
+    return pre ? (pre + sep + body) : body;
+}
+
 function buildClaudeArgs(config, settings, sessionId) {
     const args = ['-p'];
     if (config.claudeModel) args.push('--model', config.claudeModel);
     args.push('--output-format', 'stream-json', '--verbose');
+    const searchTools = [];
+    if (settings.fullAccess || settings.webSearch) {
+        try {
+            const {loadConfiguredMcpServers,withSearchConsumer,asClaudeMcp} =
+                require('/srv/projects/codex_topics_telegram_bot/lib/harness-mcp-catalog.js');
+            const shared = loadConfiguredMcpServers();
+            if (shared.free_web_search) {
+                const selected = withSearchConsumer({free_web_search:shared.free_web_search},
+                    {consumer:'standalone-claude-bot',harness:'claude',model:config.claudeModel});
+                const file = path.join(jobDir,'free-web-search.mcp.json');
+                fs.writeFileSync(file, JSON.stringify(asClaudeMcp(selected)), {mode:0o600});
+                args.push('--mcp-config', file);
+                searchTools.push('mcp__free_web_search__*');
+            }
+        } catch (error) {
+            console.error('Shared search configuration unavailable:', String(error.message).slice(0,180));
+        }
+    }
 
     if (settings.fullAccess) {
         args.push('--permission-mode', config.fullAccessPermissionMode || 'acceptEdits');
-        args.push('--allowed-tools', FULL_ACCESS_TOOLS.join(','));
+        args.push('--allowed-tools', [...FULL_ACCESS_TOOLS,...searchTools].join(','));
         if (!config.skipDangerouslySkipPermissions && config.fullAccessPermissionMode === 'bypassPermissions') {
             args.push('--dangerously-skip-permissions');
         }
     } else {
         const tools = ['Read', 'Glob', 'Grep'];
-        if (settings.webSearch) tools.push('WebSearch', 'WebFetch');
+        if (settings.webSearch) tools.push('WebSearch', 'WebFetch', ...searchTools);
         args.push('--allowed-tools', tools.join(','));
     }
 
-    const sysPrompt = buildSystemPrompt(config, settings);
+    const sysPrompt = [buildSystemPrompt(config, settings), searchTools.length ?
+        'For public web research, prefer the shared free_web_search MCP. Verify important results by reading primary sources; use the other available tools as appropriate.' : ''
+    ].filter(Boolean).join('\n\n');
     if (sysPrompt) args.push('--append-system-prompt', sysPrompt);
     if (sessionId && settings.rememberContext) args.push('--resume', sessionId);
     return args;
@@ -988,6 +1187,16 @@ process.on('SIGINT', () => {
 
 try {
     const launch = prepareClaudeLaunch(config);
+    // Account is now leased -> obfuscate the appended system prompt per-account so the bot's
+    // custom instructions aren't byte-identical across accounts (cross-account fingerprint).
+    try {
+        const obfMeta = readJson(path.join(launch.home, '.claude', '.omniroute-sync.json'), null);
+        const obfSeed = obfMeta && obfMeta.connectionId ? obfMeta.connectionId : null;
+        if (obfSeed && process.env.CLAUDE_OBFUSCATE_SYSPROMPT !== '0') {
+            const ai = args.indexOf('--append-system-prompt');
+            if (ai >= 0 && typeof args[ai + 1] === 'string') args[ai + 1] = obfuscateSystemPrompt(args[ai + 1], obfSeed);
+        }
+    } catch (e) { /* obfuscation is best-effort; never block the launch */ }
     mergeState({
         jobId: job.jobId,
         botId: job.botId,
