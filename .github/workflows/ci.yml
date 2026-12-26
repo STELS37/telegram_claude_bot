@@ -1,0 +1,43 @@
+name: GS Repo Gate CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  gs-repo-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Verify pure-GS zero-libc hygiene, SHA256SUMS, ELF64 headers, parity
+        run: |
+          if command -v gs-repo-gate >/dev/null 2>&1; then
+            gs-repo-gate .
+          else
+            python3 - << 'PY'
+          import struct, subprocess, sys
+          from pathlib import Path
+          root = Path(".")
+          gs_dir = root / "gs-zero-libc"
+          bak = [p for p in root.rglob("*") if ".git" not in p.parts and "node_modules" not in p.parts and ".venv" not in p.parts and p.is_file() and (".bak" in p.name or p.name.endswith("~"))]
+          c_files = list(gs_dir.glob("*.c"))
+          assert not bak and not c_files, f"hygiene fail bak={bak[:3]} c={c_files[:3]}"
+          subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=str(gs_dir), check=True)
+          for elf in sorted(gs_dir.glob("*.elf")):
+              d = elf.read_bytes()
+              assert d[:4] == b"\x7fELF" and d[4] == 2, elf.name
+              phoff = struct.unpack_from("<Q", d, 32)[0]
+              phent, phnum = struct.unpack_from("<HH", d, 54)
+              for i in range(phnum):
+                  assert struct.unpack_from("<I", d, phoff + i * phent)[0] not in (2, 3), elf.name
+          vp = gs_dir / "verify_parity.py"
+          if vp.exists():
+              subprocess.run([sys.executable, str(vp)], check=True)
+          print("GS_REPO_GATE=PASS")
+          PY
+          fi
