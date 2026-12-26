@@ -28,10 +28,10 @@
     "rule": "Verify SHA256SUMS and parity exam via gs-repo-gate on every pure-GS kernel update."
   },
   "exam": {
-    "path": "gs-zero-libc/verify_parity.py",
+    "path": "gs-zero-libc/tcb_wave2_retire_gate.elf",
     "cmd": [
-      "python3",
-      "gs-zero-libc/verify_parity.py"
+      "./gs-zero-libc/tcb_wave2_retire_gate.elf",
+      "."
     ],
     "independent": true
   }
