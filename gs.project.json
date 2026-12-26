@@ -1,0 +1,38 @@
+{
+  "schema": "gs-project-passport/v1",
+  "id": "telegram-claude-bot",
+  "title": "Telegram Claude Bot",
+  "kind": "service",
+  "version": "v1",
+  "source": "gs-zero-libc/tcb_zero_libc_suite_gate.gs",
+  "entry_fn": null,
+  "targets": {
+    "x86_64-linux-elf64": "verified",
+    "aarch64-linux-elf64": "emit_only",
+    "wasm32-mvp": "emit_only"
+  },
+  "capabilities": [
+    "compute",
+    "fs_ro"
+  ],
+  "state_schema": {
+    "version": "telegram-claude-bot-gs/v1",
+    "format": "zero-libc-elf64",
+    "deterministic": true
+  },
+  "migration": {
+    "policy": "strict_schema_match",
+    "from_versions": [
+      "v1"
+    ],
+    "rule": "Verify SHA256SUMS and parity exam via gs-repo-gate on every pure-GS kernel update."
+  },
+  "exam": {
+    "path": "gs-zero-libc/verify_parity.py",
+    "cmd": [
+      "python3",
+      "gs-zero-libc/verify_parity.py"
+    ],
+    "independent": true
+  }
+}
